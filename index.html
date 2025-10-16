@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>S3 分片上传 + 断点续传 Demo</title>
+  <style>
+    body { font-family: sans-serif; margin: 20px; }
+    #log { white-space: pre-line; background: #f8f8f8; padding: 10px; border-radius: 6px; max-height: 300px; overflow: auto; }
+    
+    /* 进度条样式 */
+    .progress-container {
+      width: 100%;
+      background-color: #f0f0f0;
+      border-radius: 4px;
+      margin: 15px 0;
+      height: 20px;
+      position: relative;
+    }
+    
+    .progress-bar {
+      height: 100%;
+      background-color: #4CAF50;
+      border-radius: 4px;
+      width: 0%;
+      transition: width 0.3s;
+    }
+    
+    .progress-text {
+      position: absolute;
+      text-align: center;
+      width: 100%;
+      font-size: 14px;
+      font-weight: bold;
+      line-height: 20px;
+      color: #333;
+    }
+    
+    .status {
+      margin: 10px 0;
+      font-weight: bold;
+    }
+  </style>
+  <!-- 引入 SparkMD5 库，用于计算 MD5 值 -->
+  <script src="https://cdn.jsdelivr.net/npm/spark-md5@3.0.2/spark-md5.min.js"></script>
+</head>
+<body>
+  <h2>AWS S3 分片上传 + 断点续传 Demo</h2>
+  <div class="status" id="status">等待选择文件...</div>
+  
+  <div class="progress-container" id="progress-container" style="display: none;">
+    <div class="progress-bar" id="progress-bar"></div>
+    <div class="progress-text" id="progress-text">0%</div>
+  </div>
+  
+  <input type="file" id="fileInput" />
+  <button id="uploadBtn">开始上传</button>
+  <button id="resumeBtn">恢复上传</button>
+  
+  <h3>上传日志</h3>
+  <pre id="log"></pre>
+
+  <script>
+    const SERVER_BASE = "http://localhost:8080";
+    const CHUNK_SIZE = 5 * 1024 * 1024; // 每片 5MB
+    const CONCURRENCY = 3;
+    const STORAGE_KEY = "s3_upload_tasks";
+    const MAX_RETRIES = 3; // 最大重试次数
+    const RETRY_DELAY = 1000; // 重试间隔时间(毫秒)
+    const COMPLETE_DELAY = 2000; // 上传完成后等待合并的时间(毫秒)
+    
+    // 进度分配比例 - 总进度100%分配给各阶段
+    const PROGRESS_WEIGHT = {
+      MD5: 20,      // MD5计算占20%
+      UPLOAD: 75,   // 分片上传占75%
+      COMPLETE: 5   // 合并占5%
+    };
+    
+    // 延迟函数 - 用于重试间隔（全局定义）
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+    // 更新状态和进度条
+    const updateStatus = (msg) => {
+      document.getElementById("status").textContent = msg;
+    };
+    
+    const updateProgress = (percent) => {
+      const progressBar = document.getElementById("progress-bar");
+      const progressText = document.getElementById("progress-text");
+      const progressContainer = document.getElementById("progress-container");
+      
+      progressContainer.style.display = "block";
+      progressBar.style.width = percent + "%";
+      progressText.textContent = percent + "%";
+    };
+    
+    const log = (msg) => {
+      console.log(msg);
+      document.getElementById("log").textContent += msg + "\n";
+    };
+
+    function saveTaskState(key, state) {
+      const all = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      all[key] = state;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    }
+
+    function loadTaskState(key) {
+      const all = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      return all[key];
+    }
+
+    function removeTaskState(key) {
+      const all = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+      delete all[key];
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(all));
+    }
+
+    // 计算文件分片的 MD5 哈希值
+    async function calculateMD5(blob) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = function(e) {
+          const spark = new SparkMD5.ArrayBuffer();
+          spark.append(e.target.result);
+          const md5Hash = spark.end();
+          resolve(`"${md5Hash}"`); // 添加引号，符合 S3 ETag 格式
+        };
+        reader.readAsArrayBuffer(blob);
+      });
+    }
+
+    // 预先为所有分片计算 ETag (MD5)
+    async function preparePartETags(file, updateProgressCallback) {
+      const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+      const etags = [];
+      
+      updateStatus("计算文件指纹...");
+      log("计算文件分片MD5值...");
+      
+      for (let i = 1; i <= totalParts; i++) {
+        const start = (i - 1) * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const blob = file.slice(start, end);
+        
+        // 更新计算进度 (MD5阶段的进度)
+        const calcProgress = Math.floor((i / totalParts) * 100);
+        const overallProgress = Math.floor((calcProgress * PROGRESS_WEIGHT.MD5) / 100);
+        updateProgressCallback(overallProgress);
+        
+        const etag = await calculateMD5(blob);
+        etags.push({ partNumber: i, etag: etag });
+      }
+      
+      log(`MD5计算完成，共${totalParts}个分片`);
+      return etags;
+    }
+
+    async function uploadFile(file, resume = false) {
+      // 初始化总体进度
+      updateProgress(0);
+      
+      const key = "uploads/" + file.name;
+      let task = loadTaskState(key);
+
+      if (!resume || !task) {
+        updateStatus("开始上传: " + file.name);
+        log("开始上传: " + file.name);
+        
+        // 1. 预先计算所有分片的 ETag
+        const partETags = await preparePartETags(file, progress => {
+          updateProgress(progress);
+        });
+        
+        // 2. 创建多部分上传
+        updateStatus("创建上传任务...");
+        log("创建多部分上传...");
+        const createResp = await fetch(`${SERVER_BASE}/createMultipart`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key }),
+        });
+        const { uploadId } = await createResp.json();
+        
+        // 3. 初始化任务状态，包含所有预计算的 ETag
+        task = { 
+          key, 
+          uploadId, 
+          parts: [], // 已上传的部分
+          partETags: partETags.map(p => ({ 
+            PartNumber: p.partNumber, 
+            ETag: p.etag,
+            uploaded: false 
+          }))
+        };
+        saveTaskState(key, task);
+      } else {
+        log("恢复上传: " + file.name);
+        // 如果是旧版任务状态，更新为新格式
+        if (!task.partETags) {
+          log("旧任务格式，需要重新计算所有分片的 MD5");
+          const partETags = await preparePartETags(file, progress => {
+            updateProgress(progress);
+          });
+          task.partETags = partETags.map(p => ({
+            PartNumber: p.partNumber,
+            ETag: p.etag,
+            uploaded: task.parts.some(part => part.PartNumber === p.partNumber)
+          }));
+          // 保留已上传的部分
+          saveTaskState(key, task);
+        }
+      }
+
+      const uploadId = task.uploadId;
+      const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+      // 找出未上传的分片
+      const needUpload = task.partETags.filter(p => !p.uploaded).map(p => p.PartNumber);
+
+      log(`文件总分片数: ${totalParts}, 已上传: ${totalParts - needUpload.length}, 需上传: ${needUpload.length}`);
+
+      if (needUpload.length === 0) {
+        log("所有分片已存在，直接完成上传。");
+        return completeUpload(key, uploadId, task.partETags);
+      }
+
+      // 获取预签名 URL
+      const presignResp = await fetch(`${SERVER_BASE}/presignParts?key=${encodeURIComponent(key)}&uploadId=${encodeURIComponent(uploadId)}&partCount=${totalParts}`);
+      const { urls } = await presignResp.json();
+
+      let uploadedCount = totalParts - needUpload.length;
+      const total = totalParts;
+
+      async function uploadPart(i) {
+        const start = (i - 1) * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const blob = file.slice(start, end);
+        const url = urls[i - 1];
+        
+        // 获取预计算的 ETag
+        const partInfo = task.partETags.find(p => p.PartNumber === i);
+        if (!partInfo) {
+          throw new Error(`无法找到分片 ${i} 的预计算 ETag`);
+        }
+        
+        // 带重试的上传函数
+        async function attemptUpload(retryCount = 0) {
+          try {
+            // 使用 XMLHttpRequest 上传分片
+            await new Promise((resolve, reject) => {
+              const xhr = new XMLHttpRequest();
+              xhr.open('PUT', url);
+              
+              xhr.onload = function() {
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  // 上传成功
+                  resolve();
+                } else {
+                  reject(new Error(`HTTP错误: ${xhr.status}`));
+                }
+              };
+              
+              xhr.onerror = function() {
+                reject(new Error("网络错误"));
+              };
+              
+              xhr.ontimeout = function() {
+                reject(new Error("上传超时"));
+              };
+              
+              // 设置超时时间
+              xhr.timeout = 30000; // 30秒
+              
+              // 进度显示
+              let lastReported = 0;
+              xhr.upload.onprogress = function(e) {
+                if (e.lengthComputable) {
+                  const percentComplete = Math.floor((e.loaded / e.total) * 100);
+                  // 每25%更新一次进度
+                  if (percentComplete >= lastReported + 25) {
+                    lastReported = Math.floor(percentComplete / 25) * 25;
+                  }
+                }
+              };
+              
+              xhr.send(blob);
+            });
+            
+            // 上传成功
+            return true;
+          } catch (error) {
+            // 达到最大重试次数
+            if (retryCount >= MAX_RETRIES) {
+              throw new Error(`分片 ${i} 上传失败，已重试 ${retryCount} 次: ${error.message}`);
+            }
+            
+            // 记录重试信息
+            const nextRetry = retryCount + 1;
+            log(`分片 ${i} 上传失败 (${error.message})，${nextRetry}/${MAX_RETRIES} 次重试...`);
+            updateStatus(`分片 ${i} 重试中 (${nextRetry}/${MAX_RETRIES})...`);
+            
+            // 延迟后重试
+            await delay(RETRY_DELAY);
+            return attemptUpload(nextRetry);
+          }
+        }
+        
+        try {
+          // 开始上传（带重试）
+          await attemptUpload();
+          
+          // 上传成功，标记为已上传
+          partInfo.uploaded = true;
+          uploadedCount++;
+          saveTaskState(key, task);
+          
+          // 更新上传进度 (转换为总体进度)
+          const uploadPercent = Math.floor((uploadedCount / total) * 100);
+          const overallProgress = PROGRESS_WEIGHT.MD5 + Math.floor((uploadPercent * PROGRESS_WEIGHT.UPLOAD) / 100);
+          updateProgress(overallProgress);
+          updateStatus(`上传中: ${uploadPercent}%`);
+          
+          // 每10%记录一次日志
+          if (uploadPercent % 10 === 0 || uploadedCount === total) {
+            log(`上传进度: ${uploadPercent}%`);
+          }
+        } catch (error) {
+          log(`错误: ${error.message}`);
+          throw error;
+        }
+      }
+
+      // 并发上传控制
+      const pool = [];
+      for (const i of needUpload) {
+        const p = uploadPart(i);
+        pool.push(p);
+        if (pool.length >= CONCURRENCY) {
+          await Promise.race(pool.map(t => t.catch(() => null)));
+          pool.splice(0, pool.length - CONCURRENCY + 1);
+        }
+      }
+      await Promise.all(pool);
+
+      // 在合并前等待一段时间，确保S3服务器已处理完所有分片
+      updateStatus("等待分片处理完成...");
+      log("等待分片处理完成，延迟 " + COMPLETE_DELAY/1000 + " 秒...");
+      updateProgress(PROGRESS_WEIGHT.MD5 + PROGRESS_WEIGHT.UPLOAD);
+      await delay(COMPLETE_DELAY);
+      
+      updateStatus("合并文件分片...");
+      log("开始合并分片...");
+      await completeUpload(key, uploadId, task.partETags);
+      removeTaskState(key);
+      updateProgress(100);
+      updateStatus("上传完成: " + file.name);
+      updateStatus("文件key: "+key);
+      log("上传完成：" + file.name);
+    }
+
+    async function completeUpload(key, uploadId, partETags) {
+      // 筛选出已上传的部分
+      const uploadedParts = partETags.filter(p => p.uploaded || p.ETag);
+      
+      if (uploadedParts.length === 0) {
+        updateStatus("错误: 没有已上传的分片");
+        log("错误: 没有已上传的分片");
+        return;
+      }
+      
+      // 记录将要发送的所有分片信息，便于调试
+      log(`正在合并 ${uploadedParts.length} 个分片...`);
+      uploadedParts.forEach((part, index) => {
+        log(`分片 ${index+1}: 编号=${part.PartNumber}, ETag=${part.ETag.replace(/^"|"$/g, "")}`);
+      });
+      
+      // 带重试的合并请求
+      async function attemptComplete(retryCount = 0) {
+        try {
+          const resp = await fetch(`${SERVER_BASE}/completeUpload`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ 
+              key, 
+              uploadId, 
+              parts: uploadedParts.map(part => ({
+                // 确保 ETag 没有引号包裹
+                ETag: part.ETag.replace(/^"|"$/g, ""),
+                PartNumber: part.PartNumber
+              })) 
+            }),
+          });
+          
+          const res = await resp.json();
+          if (res.error) {
+            throw new Error(res.error);
+          }
+          return res;
+        } catch (error) {
+          // 达到最大重试次数
+          if (retryCount >= MAX_RETRIES) {
+            throw new Error(`合并分片失败，已重试 ${retryCount} 次: ${error.message}`);
+          }
+          
+          // 记录重试信息
+          const nextRetry = retryCount + 1;
+          log(`合并分片失败 (${error.message})，${nextRetry}/${MAX_RETRIES} 次重试...`);
+          updateStatus(`合并分片重试中 (${nextRetry}/${MAX_RETRIES})...`);
+          
+          // 延迟后重试
+          await delay(RETRY_DELAY);
+          return attemptComplete(nextRetry);
+        }
+      }
+      
+      try {
+        await attemptComplete();
+        updateStatus("上传成功");
+        updateProgress(100); // 完成100%进度
+        log("文件已成功合并");
+      } catch (error) {
+        updateStatus("合并失败: " + error.message);
+        log("合并失败: " + error.message);
+        throw error;
+      }
+    }
+
+    document.getElementById("uploadBtn").onclick = async () => {
+      const file = document.getElementById("fileInput").files[0];
+      if (!file) return alert("请选择文件");
+      document.getElementById("log").textContent = "";
+      document.getElementById("progress-container").style.display = "block";
+      
+      try {
+        await uploadFile(file, false);
+      } catch (error) {
+        updateStatus("上传失败: " + error.message);
+        log("上传失败: " + error.message);
+      }
+    };
+
+    document.getElementById("resumeBtn").onclick = async () => {
+      const file = document.getElementById("fileInput").files[0];
+      if (!file) return alert("请选择文件");
+      document.getElementById("log").textContent = "";
+      document.getElementById("progress-container").style.display = "block";
+      
+      try {
+        await uploadFile(file, true);
+      } catch (error) {
+        updateStatus("恢复上传失败: " + error.message);
+        log("恢复上传失败: " + error.message);
+      }
+    };
+  </script>
+</body>
+</html>
